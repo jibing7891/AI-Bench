@@ -476,13 +476,21 @@ function updateActiveTaskRuns(next) {
   tasks = next;
   renderTaskCompletion();
 }
+let pendingProviderDelete = null;
+function clearAutoError() {
+  pendingProviderDelete = null;
+  $("#automationError").hidden = true;
+  $("#providerDeleteActions").hidden = true;
+  $("#automationMessage").textContent = "";
+}
+automationDialog.addEventListener("close", clearAutoError);
 function autoError(error) {
-  const host = $("#automationError");
-  if (!host) return;
-  host.textContent = error?.message || String(error);
-  host.hidden = false;
+  clearAutoError();
+  $("#automationMessage").textContent = error?.message || String(error);
+  $("#automationError").hidden = false;
 }
 function setAutoTab(tab) {
+  clearAutoError();
   automationTab = tab;
   positionCompletion();
   $(".automation-body").scrollTop = 0;
@@ -511,6 +519,53 @@ function renderProviders() {
     '<button class="btn" data-op="editProvider" data-id="'+escapeHtml(item.id)+'">编辑</button>'+
     '<button class="btn danger" data-op="deleteProvider" data-id="'+escapeHtml(item.id)+'">删除</button></div></div>'
   }).join("") : '<div class="empty">还没有供应商，请先添加供应商配置。</div>';
+}
+async function askProviderDelete(button) {
+  clearAutoError();
+  const id = button.dataset.id;
+  const provider = providers.find(item => item.id === id);
+  if (!provider) return;
+  const pending = pendingProviderDelete = {id, button};
+  let snapshot;
+  try {
+    snapshot = await request("/api/tasks");
+  } catch (error) {
+    if (pendingProviderDelete === pending) autoError(error);
+    return;
+  }
+  if (pendingProviderDelete !== pending || !automationDialog.open) return;
+  const linked = snapshot.tasks.filter(task => task.provider_id === id);
+  if (!linked.length) {
+    if (!confirm("删除供应商「"+provider.name+"」？")) return clearAutoError();
+    return deleteProvider(pending);
+  }
+  const title = "供应商「"+provider.name+"」关联了 "+linked.length+" 个任务。";
+  let blocked = "";
+  if (!snapshot.supports_related_task_delete)
+    blocked = "请先在「工具」中停止服务，重新启动评测台后再删除。";
+  else if (linked.some(isActive))
+    blocked = "有任务正在运行或排队，请等待完成或先取消运行，再重新删除。";
+  // Keep exactly the IDs shown for confirmation, even if polling discovers more tasks.
+  if (!blocked) pending.taskIds = linked.map(task => task.id);
+  $("#automationMessage").textContent = title+"\n"+(blocked || "删除后无法恢复，已有作品和评分会保留。");
+  $("#confirmProviderDelete").disabled = Boolean(blocked);
+  $("#providerDeleteActions").hidden = false;
+  $("#automationError").hidden = false;
+  $("#cancelProviderDelete").focus({preventScroll:true});
+}
+async function deleteProvider({id, taskIds, button}) {
+  clearAutoError();
+  button.disabled = true;
+  try {
+    const result = await request("/api/providers/delete", {id, related_task_ids:taskIds});
+    if (taskIds && result.deleted_tasks !== taskIds.length)
+      throw new Error("未能确认关联任务的删除结果，请刷新页面核对。");
+    if (taskIds?.includes($("#taskForm").dataset.editId)) closeTaskForm();
+    await loadAutomationData();
+    notify(taskIds ? "已删除供应商及 "+result.deleted_tasks+" 个关联任务" : "供应商已删除");
+  } finally {
+    button.disabled = false;
+  }
 }
 function runDetails(item, record) {
   const status = Object.hasOwn(runStates,item.status) ? item.status : "idle";
@@ -703,6 +758,7 @@ function resetCatalog() {
   modelStatus.classList.remove("error");
 }
 function closeProviderForm() {
+  clearAutoError();
   resetCatalog();
   providerForm.elements.api_key.value = "";
   providerForm.hidden = true;
@@ -712,6 +768,7 @@ function closeProviderForm() {
   $(".automation-body").scrollTop = 0;
 }
 function newProvider() {
+  clearAutoError();
   resetCatalog();
   const f=$("#providerForm"); f.hidden=false; $("#providerListView").hidden=true; f.reset(); f.dataset.editId="";
   updateAutomationBodyLayout();
@@ -726,6 +783,7 @@ function newProvider() {
 }
 function editProvider(id) {
   const item=providers.find(p=>p.id===id); if(!item)return;
+  clearAutoError();
   resetCatalog();
   const f=$("#providerForm"); f.hidden=false; $("#providerListView").hidden=true; f.dataset.editId=id;
   updateAutomationBodyLayout();
@@ -758,7 +816,7 @@ async function fetchProviderModels() {
   modelStatus.classList.remove("error");
   setCatalogBusy(true);
   modelStatus.textContent = "正在向供应商读取模型列表。";
-  $("#automationError").hidden = true;
+  clearAutoError();
   try {
     const {models, catalog_path} = await request("/api/providers/models", payload);
     if (version !== catalogVersion) return;
@@ -862,7 +920,7 @@ async function submitTasks(ids) {
   submitting = true;
   clearTimeout(syncTimer);
   ++syncVersion;
-  $("#automationError").hidden = true;
+  clearAutoError();
   renderTasks();
   const queued = [];
   try {
@@ -980,7 +1038,13 @@ automationDialog.addEventListener("click",async e=>{
       modelStatus.textContent="已恢复获取前的模型列表。";
     }
     else if(op==="editProvider")editProvider(id);
-    else if(op==="deleteProvider"&&confirm("删除这个供应商？")){await request("/api/providers/delete",{id});await loadAutomationData();notify("供应商已删除")}
+    else if(op==="deleteProvider")await askProviderDelete(b);
+    else if(op==="cancelProviderDelete"){
+      const button = pendingProviderDelete?.button;
+      clearAutoError();
+      button?.focus();
+    }
+    else if(op==="confirmProviderDelete" && pendingProviderDelete?.taskIds)await deleteProvider(pendingProviderDelete);
     else if(op==="newTask")newTask();
     else if(op==="editTask")editTask(id);
     else if(op==="cancelTask")closeTaskForm();

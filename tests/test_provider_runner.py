@@ -115,6 +115,17 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaises(ProviderError):
             self.runner.remove_provider(self.provider["id"])
 
+    def test_provider_delete_restores_tasks_if_provider_write_fails(self):
+        task = self.runner.save_task(self.task_args)
+        with patch.object(self.runner.providers, "_write", side_effect=OSError("write failed")):
+            with self.assertRaises(OSError):
+                self.runner.remove_provider(self.provider["id"], related_task_ids=[task["id"]])
+        self.assertEqual(self.runner.list_tasks(), [task])
+        self.runner.close(wait=True)
+        self.runner = self.make_runner()
+        self.assertEqual(self.runner.list_tasks(), [task])
+        self.assertEqual(self.runner.providers.list_public(), [self.provider])
+
     def test_cancel_discards_inflight_and_queued_results(self):
         gate = threading.Event()
         started = threading.Event()
@@ -129,10 +140,15 @@ class ProviderTests(unittest.TestCase):
             second = self.runner.save_task(self.task_args)["id"]
             self.runner.run_task(first)
             self.assertTrue(started.wait(3))
+            with self.assertRaisesRegex(ProviderError, "运行或排队"):
+                self.runner.remove_provider(self.provider["id"], related_task_ids=[first, second])
             self.runner.run_task(second)
             with self.assertRaises(ProviderError):
                 self.runner.run_task(first)
             self.assertTrue(self.runner.cancel(first))
+            with self.assertRaisesRegex(ProviderError, "运行或排队"):
+                self.runner.remove_provider(self.provider["id"], related_task_ids=[first, second])
+            self.assertEqual(self.runner.providers.list_public(), [self.provider])
             self.assertTrue(self.runner.cancel(second))
             gate.set()
             self.runner.close(wait=True)

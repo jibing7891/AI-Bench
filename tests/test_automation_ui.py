@@ -341,12 +341,12 @@ class AutomationBrowserTests(unittest.TestCase):
 
         self.assertEqual(self.errors, [])
 
-    def configure_local_tasks(self, models):
+    def configure_local_tasks(self, models, *, name="本机状态测试供应商"):
         provider = self.app.runner.providers.save({
-            "name": "本机状态测试供应商",
+            "name": name,
             "api_url": "http://127.0.0.1:9/v1/chat/completions",
             "protocol": "chat", "api_key": "local-test-key",
-            "models": models, "enabled": True, "timeout": 10,
+            "models": models or ["unused-model"], "enabled": True, "timeout": 10,
         })
         return [self.app.runner.save_task({
             "name": "状态测试 " + model, "provider_id": provider["id"],
@@ -360,6 +360,118 @@ class AutomationBrowserTests(unittest.TestCase):
         q('#toolsPanel [data-do="automation"]').click()
         q('.automation-tabs [data-atab="tasks"]').click()
         return q
+
+    def test_linked_provider_delete_alert_stays_above_the_list(self):
+        for index in range(12):
+            self.configure_local_tasks([f"linked-model-{index}"], name=f"本机滚动供应商 {index}")
+        providers = self.app.runner.providers.list_public()
+        tasks = self.app.runner.list_tasks()
+        q = self.open_tasks()
+        alert = q("#automationError")
+        listing = q("#providersList")
+        for width, height in ((1350, 850), (375, 780)):
+            with self.subTest(width=width, height=height):
+                self.page.set_viewport_size({"width": width, "height": height})
+                q('.automation-tabs [data-atab="providers"]').click()
+                expect(listing.locator(".item")).to_have_count(len(providers))
+                before = listing.bounding_box()
+                listing.locator('[data-op="deleteProvider"]').last.click()
+                expect(alert).to_be_visible()
+                expect(alert).to_contain_text(providers[-1]["name"])
+                expect(alert).to_contain_text("关联")
+                expect(alert).to_contain_text("1 个任务")
+                expect(q("#cancelProviderDelete")).to_have_text("取消")
+                expect(q("#confirmProviderDelete")).to_have_text("删除供应商及关联任务")
+                banner = alert.bounding_box()
+                after = listing.bounding_box()
+                footer = q(".provider-footer").bounding_box()
+                self.assertLessEqual(banner["height"], height * 0.2)
+                self.assertTrue(alert.evaluate("el => el.scrollWidth <= el.clientWidth + 1"))
+                self.assertLessEqual(banner["y"] + banner["height"], after["y"])
+                self.assertAlmostEqual(before["width"], after["width"], delta=1)
+                self.assertTrue(listing.evaluate("el => el.scrollHeight > el.clientHeight && el.clientHeight > 0"))
+                self.assertLessEqual(after["y"] + after["height"], footer["y"] + 1)
+                self.assertLessEqual(footer["y"] + footer["height"], height)
+                q('.automation-tabs [data-atab="tasks"]').click()
+                expect(alert).to_be_hidden()
+                self.assertEqual(self.app.runner.providers.list_public(), providers)
+                self.assertEqual(self.app.runner.list_tasks(), tasks)
+        self.assertEqual(self.errors, [])
+
+    def test_linked_provider_delete_requires_confirmation_and_preserves_other_tasks(self):
+        kept = self.configure_local_tasks(["kept-model"], name="保留的供应商")
+        remaining = self.app.runner.providers.list_public()
+        linked = self.configure_local_tasks(["first", "second"], name="待删供应商")
+        q = self.open_tasks()
+        q('.automation-tabs [data-atab="providers"]').click()
+        delete = q(f'#providersList [data-op="deleteProvider"][data-id="{linked[0]["provider_id"]}"]')
+        delete.click()
+        expect(q("#automationError")).to_contain_text("待删供应商")
+        expect(q("#automationError")).to_contain_text("2 个任务")
+        q("#cancelProviderDelete").click()
+        expect(q("#automationError")).to_be_hidden()
+        expect(delete).to_be_visible()
+        self.assertEqual(self.app.runner.list_tasks(), kept + linked)
+
+        delete.click()
+        q("#confirmProviderDelete").click()
+        expect(q("#automationError")).to_be_hidden()
+        expect(q("#providersList .item")).to_have_count(1)
+        expect(q("#providersList")).to_contain_text("保留的供应商")
+        q('.automation-tabs [data-atab="tasks"]').click()
+        expect(q("#tasksList .run-row")).to_have_count(1)
+        expect(q("#tasksList")).to_contain_text("kept-model")
+        self.assertEqual(self.app.runner.providers.list_public(), remaining)
+        self.assertEqual(self.app.runner.list_tasks(), kept)
+        self.model_patch.assert_not_called()
+        self.assertEqual(self.errors, [])
+
+    def test_provider_delete_rejects_changed_tasks_and_blocks_running_tasks(self):
+        first, = self.configure_local_tasks(["first"])
+        q = self.open_tasks()
+        q('.automation-tabs [data-atab="providers"]').click()
+        delete = q('#providersList [data-op="deleteProvider"]')
+        delete.click()
+        expect(q("#automationMessage")).to_contain_text("1 个任务")
+        second = self.app.runner.save_task({"provider_id": first["provider_id"], "model": "first"})
+        q("#confirmProviderDelete").click()
+        expect(q("#automationMessage")).to_contain_text("关联任务已变化")
+        expect(q("#providerDeleteActions")).to_be_hidden()
+        self.assertEqual(self.app.runner.list_tasks(), [first, second])
+
+        self.app.runner.run_task(first["id"])
+        self.assertTrue(self.started.wait(3))
+        try:
+            delete.click()
+            expect(q("#automationMessage")).to_contain_text("2 个任务")
+            expect(q("#automationMessage")).to_contain_text("运行或排队")
+            expect(q("#confirmProviderDelete")).to_be_disabled()
+            q("#cancelProviderDelete").click()
+            expect(q("#automationError")).to_be_hidden()
+            self.assertEqual(len(self.app.runner.providers.list_public()), 1)
+            self.assertEqual(len(self.app.runner.list_tasks()), 2)
+        finally:
+            self.app.runner.cancel(first["id"])
+            self.progress_release.set()
+            self.release.set()
+        self.assertEqual(self.errors, [])
+
+    def test_unlinked_provider_delete_uses_native_confirmation(self):
+        self.configure_local_tasks([], name="没有任务的供应商")
+        q = self.open_tasks()
+        q('.automation-tabs [data-atab="providers"]').click()
+        delete = q('#providersList [data-op="deleteProvider"]')
+        with self.page.expect_event("dialog") as cancelled:
+            self.page.once("dialog", lambda dialog: dialog.dismiss())
+            delete.click()
+        self.assertEqual(cancelled.value.type, "confirm")
+        expect(delete).to_be_visible()
+        expect(q("#automationError")).to_be_hidden()
+        self.page.once("dialog", lambda dialog: dialog.accept())
+        delete.click()
+        expect(q("#providersList .item")).to_have_count(0)
+        self.assertEqual(self.app.runner.providers.list_public(), [])
+        self.assertEqual(self.errors, [])
 
     def test_provider_and_task_lists_open_separate_forms_and_return(self):
         self.configure_local_tasks(["separate-view-model"])

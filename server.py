@@ -163,6 +163,9 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(identifier, str) or not identifier.strip():
             raise ValueError("请指定要操作的供应商或任务")
         if path == "/api/providers/delete":
+            if "related_task_ids" in payload:
+                count = runner.remove_provider(identifier, related_task_ids=payload["related_task_ids"])
+                return self.send({"ok": True, "deleted_tasks": count})
             runner.remove_provider(identifier)
         elif path == "/api/tasks/run":
             return self.send({"task": runner.run_task(identifier)})
@@ -202,7 +205,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/providers":
                 return self.send({"providers": app.runner.providers.list_public()})
             if path == "/api/tasks":
-                return self.send({"tasks": app.runner.list_tasks()})
+                return self.send({"tasks": app.runner.list_tasks(), "supports_related_task_delete": True})
             if path == "/api/daily":
                 return self.send(app.daily_status())
             if path == "/api/board":

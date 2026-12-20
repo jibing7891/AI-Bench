@@ -195,6 +195,30 @@ class ServerTests(unittest.TestCase):
                 self.assertNotIn(payload["api_key"], str(error))
         self.assertEqual([call[1] for call in calls], ["/redirect/models", "/denied/models", "/invalid/models"])
 
+    def test_provider_delete_requires_all_and_only_confirmed_tasks(self):
+        config = dict(name="测试", api_url="https://example.invalid/v1/chat/completions",
+                      api_key="local-test-key", models=["model"])
+        provider = self.api("/api/providers", config)["provider"]
+        other = self.api("/api/providers", dict(config, name="保留"))["provider"]
+        args = dict(provider_id=provider["id"], model="model")
+        first = self.api("/api/tasks", args)["task"]
+        second = self.api("/api/tasks", dict(args, enabled=False))["task"]
+        keep = self.api("/api/tasks", dict(args, provider_id=other["id"]))["task"]
+        path = "/api/providers/delete"
+        target = {"id": provider["id"]}
+        self.assertIn("关联", self.api(path, target, 400)["error"])
+        a, b, foreign = first["id"], second["id"], keep["id"]
+        for ids in (None, True, [], a, [{}], [a], [a, b, b], [a, foreign], [a, b, foreign], [a, b, "old"]):
+            with self.subTest(ids=ids):
+                self.api(path, dict(target, related_task_ids=ids), 400)
+        self.assertEqual(self.api("/api/providers")["providers"], [provider, other])
+        self.assertEqual(self.api("/api/tasks")["tasks"], [first, second, keep])
+        self.assertEqual(self.api(path, dict(target, related_task_ids=[b, a])), {"ok": True, "deleted_tasks": 2})
+        self.assertEqual(self.api("/api/providers")["providers"], [other])
+        self.assertEqual(self.api("/api/tasks")["tasks"], [keep])
+        disk = self.app.live.entries.parent / "tasks.json"
+        self.assertEqual(json.loads(disk.read_text(encoding="utf-8"))["tasks"], {foreign: keep})
+
     def test_provider_to_board_and_rollover(self):
         calls = []
 
@@ -253,8 +277,13 @@ class ServerTests(unittest.TestCase):
             filed.append(filename)
             self.api("/api/question", {"text": "本地测试乙"})
             self.assertEqual(self.api("/api/question?name=" + quote(filename))["text"], expected)
-            self.api("/api/tasks/delete", {"id": task["id"]})
-            self.api("/api/providers/delete", {"id": provider["id"]})
+            if i == 0:
+                self.api("/api/save?mode=daily", {"reviews": {filename: {"visual": 8}}})
+                self.api("/api/providers/delete", {"id": provider["id"], "related_task_ids": [task["id"]]})
+                self.assertEqual(self.api("/api/question?name=" + quote(filename))["text"], expected)
+            else:
+                self.api("/api/tasks/delete", {"id": task["id"]})
+                self.assertEqual(self.api("/api/providers/delete", {"id": provider["id"]}), {"ok": True})
         self.assertEqual(self.api("/api/providers")["providers"], [])
         self.assertEqual(self.api("/api/tasks")["tasks"], [])
         status = self.api("/api/daily")
@@ -268,7 +297,6 @@ class ServerTests(unittest.TestCase):
         self.assertEqual({e["answer_A"] for e in board["entries"]}, {12})
         _, html = self.request("/work?mode=daily&name=" + quote(filed[0]))
         self.assertIn(b"bench-meta", html)
-        self.api("/api/save?mode=daily", {"reviews": {filed[0]: {"visual": 8}}})
         headers, output = self.request("/api/export?mode=daily")
         self.assertIn(status["date"], unquote(headers["Content-Disposition"]))
         table = list(csv.reader(io.StringIO(output.decode("utf-8-sig"))))

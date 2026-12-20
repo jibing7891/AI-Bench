@@ -753,6 +753,7 @@ class DailyRunStore:
 
 
 _ACTIVE = ("queued", "running")
+_UNSET = object()
 
 
 def _next(task, now):
@@ -820,13 +821,16 @@ class ProviderRunner:
                 result.append(row)
             return result
 
+    def _write_tasks(self, tasks):
+        _write(self._path, {"version": 1, "tasks": tasks})
+
     def _update(self, key, task):
         tasks = self._tasks.copy()
         if task is None:
             del tasks[key]
         else:
             tasks[key] = task
-        _write(self._path, {"version": 1, "tasks": tasks})
+        self._write_tasks(tasks)
         self._tasks = tasks
         return task.copy() if task else None
 
@@ -875,11 +879,34 @@ class ProviderRunner:
             task["next_run_at"] = _next(task, now)
             return self._update(key, task)
 
-    def remove_provider(self, provider_id):
+    def remove_provider(self, provider_id, *, related_task_ids=_UNSET):
         with self._lock:
-            if any(t["provider_id"] == provider_id for t in self._tasks.values()):
-                raise ProviderError("请先删除或转移此供应商关联的任务")
-            self.providers.remove(provider_id)
+            related = {key for key, task in self._tasks.items() if task["provider_id"] == provider_id}
+            if related_task_ids is _UNSET:
+                if related:
+                    raise ProviderError("请先删除或转移此供应商关联的任务")
+                return self.providers.remove(provider_id)
+
+            if not isinstance(related_task_ids, list) or not related_task_ids:
+                raise ProviderError("请确认要删除的关联任务")
+            confirmed = {_identifier(key) for key in related_task_ids}
+            if len(confirmed) != len(related_task_ids) or confirmed != related:
+                raise ProviderError("关联任务已变化，请刷新后重新确认删除")
+            if any(key in self._active or self._tasks[key]["status"] in _ACTIVE for key in related):
+                raise ProviderError("关联任务正在运行或排队，请等待完成或先取消任务")
+
+            remaining = {key: task for key, task in self._tasks.items() if key not in related}
+            with self.providers._lock:
+                self.providers.get(provider_id)
+                # 两个配置文件分别写入。供应商删除失败时恢复任务，内存只在两次写入成功后更新。
+                self._write_tasks(remaining)
+                try:
+                    self.providers.remove(provider_id)
+                except Exception:
+                    self._write_tasks(self._tasks)
+                    raise
+                self._tasks = remaining
+            return len(related)
 
     def remove_task(self, key):
         with self._lock:

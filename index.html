@@ -130,7 +130,13 @@
    <button class="square" data-do="dismissCompletion" aria-label="收起任务提示" title="收起任务提示"><i data-icon="close"></i></button>
  </section>
  <div class="automation-body">
-  <div id="automationError" role="alert" hidden></div>
+  <div id="automationError" hidden>
+   <div id="automationMessage" role="alert"></div>
+   <div id="providerDeleteActions" class="op-buttons" hidden>
+    <button type="button" id="cancelProviderDelete" class="btn" data-op="cancelProviderDelete">取消</button>
+    <button type="button" id="confirmProviderDelete" class="btn danger" data-op="confirmProviderDelete" aria-describedby="automationMessage">删除供应商及关联任务</button>
+   </div>
+  </div>
   <section class="automation-panel" id="providerPanel" data-panel="providers">
    <div id="providerListView" class="automation-view">
     <div class="context"><h3>模型供应商</h3><button class="btn" data-op="newProvider"><i data-icon="plus"></i>添加供应商</button></div>

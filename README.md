@@ -2,7 +2,7 @@
 
 用同一道题比较不同大模型的推理和网页生成能力。AI Bench 在本机浏览器里展示单文件 HTML 作品，你可以逐个试玩，给推理和画面打分，再导出完整榜单。
 
-**[使用手册](AI_Bench%20使用手册.md) · [默认测试题](测试题.txt) · [示例作品](examples/entries/) · [下载源码](https://github.com/chy520lyl-star/AI-Bench/archive/refs/heads/main.zip)**
+**[使用手册](AI_Bench%20使用手册.md) · [默认测试题](测试题.txt) · [示例作品](examples/entries/) · [下载源码](https://github.com/jibing7891/AI-Bench/archive/refs/heads/main.zip)**
 
 ![AI Bench 示例榜单，展示六件可试玩的 HTML 作品、两项星级和综合排名](docs/leaderboard.jpg)
 
@@ -15,7 +15,7 @@
 在 PowerShell 中运行以下命令。如果已下载并解压 ZIP，直接在包含 `server.py` 的文件夹里运行最后两行即可。
 
 ```powershell
-git clone https://github.com/chy520lyl-star/AI-Bench.git
+git clone https://github.com/jibing7891/AI-Bench.git
 cd AI-Bench
 py -3 -m pip install -r requirements.txt
 py -3 server.py --open
