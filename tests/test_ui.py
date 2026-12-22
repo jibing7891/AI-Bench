@@ -108,6 +108,9 @@ class BrowserTests(unittest.TestCase):
         card = q('article[aria-label="计数器-v1"]')
         expect(card.locator(".cover img")).to_have_class("ready", timeout=24000)
         card.locator(".cover").click()
+        # Headless screenshots bypass the Windows display overlay, so also
+        # check that the live preview keeps its compositing workaround.
+        expect(q("#stage")).to_have_css("filter", "opacity(1)")
         counter = page.frame_locator("#stage iframe")
         deadline = time.monotonic() + 12
         while not counter.locator("#add").evaluate("e => e.onclick !== null") and time.monotonic() < deadline:
