@@ -70,6 +70,20 @@ class BenchDataTests(unittest.TestCase):
             self.assertFalse(item["valid"])
             self.assertEqual(item["model"], "未标注模型")
 
+    def test_optional_generation_time_survives_import_and_ignores_invalid_values(self):
+        path = self.add(generated_at="2025-08-06T02:04:08+08:00", generation_seconds=12.5)
+        os.utime(path, (1700000000, 1700000000))
+        item, = self.entries()
+        self.assertEqual(item["generated_at"], "2025-08-06T02:04:08+08:00")
+        self.assertEqual(item["generation_seconds"], 12.5)
+        self.assertEqual(item["mtime"], 1700000000000)
+        for stamp, duration in [(None, None), ("2025-08-06T02:04:08", -1), ("bad", "3"), (42, True)]:
+            self.add(generated_at=stamp, generation_seconds=duration)
+            item, = self.entries()
+            self.assertIsNone(item["generated_at"])
+            self.assertIsNone(item["generation_seconds"])
+            self.assertTrue(item["valid"])
+
     def test_scores_merge_clear_and_round(self):
         self.add()
         self.rate(reasoning=8)
@@ -101,6 +115,66 @@ class BenchDataTests(unittest.TestCase):
         self.rate(moved.name, reasoning=3)
         moved.rename(path)
         self.assertEqual(self.entries()[0]["total"], 10)
+
+    def test_delete_requires_current_version_and_removes_only_target_review(self):
+        target = self.add("target.html")
+        kept = self.add("kept.html")
+        self.bench.save({"ground_truth": {"A": 11, "B": 22}})
+        self.rate(target.name, reasoning=8)
+        self.rate(kept.name, visual=7)
+        version = next(item["version"] for item in self.entries() if item["filename"] == target.name)
+
+        self.add(target.name, model="新版")
+        with self.assertRaisesRegex(ValueError, "已变化"):
+            self.bench.delete(target.name, version)
+        self.assertTrue(target.is_file())
+        latest = self.entries()[0]
+        self.assertEqual(latest["total"], 8)
+
+        self.bench.delete(target.name, latest["version"])
+        self.assertFalse(target.exists())
+        remaining = {item["filename"]: item for item in self.entries()}
+        self.assertEqual(set(remaining), {kept.name})
+        self.assertEqual(remaining[kept.name]["total"], 7)
+        data = json.loads(self.bench.scores.read_text(encoding="utf-8"))
+        self.assertNotIn(target.name, data["reviews"])
+        self.assertEqual(data["ground_truth"], {"A": 11, "B": 22})
+
+        self.add(target.name, model="重新添加")
+        self.assertIsNone(self.entries()[-1]["total"])
+
+    def test_delete_rejects_missing_linked_or_non_html_files(self):
+        path = self.add()
+        version = self.entries()[0]["version"]
+        self.add("作品.txt")
+        for name in ("missing.html", "../作品.html", "作品.txt", "作品.HTML"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.bench.delete(name, version)
+        for link in (path, self.bench.entries):
+            with self.subTest(link=link), patch("bench_data._linked", side_effect=lambda item: item == link):
+                with self.assertRaises(ValueError):
+                    self.bench.delete(path.name, version)
+        self.assertTrue(path.is_file())
+
+    def test_delete_keeps_work_and_rating_on_io_failure(self):
+        path = self.add()
+        self.rate(reasoning=6)
+        original = path.read_bytes()
+        scores = self.bench.scores.read_bytes()
+        version = self.entries()[0]["version"]
+        with patch.object(self.bench, "_write", side_effect=ValueError), self.assertRaises(ValueError):
+            self.bench.delete(path.name, version)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(self.bench.scores.read_bytes(), scores)
+        unlink = Path.unlink
+        def locked(file, *args, **kwargs):
+            if file == path:
+                raise PermissionError("in use")
+            return unlink(file, *args, **kwargs)
+        with patch.object(Path, "unlink", locked), self.assertRaises(PermissionError):
+            self.bench.delete(path.name, version)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(self.bench.scores.read_bytes(), scores)
 
     def test_invalid_update_is_atomic(self):
         self.add()

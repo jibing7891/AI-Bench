@@ -27,8 +27,8 @@ class ProviderTests(unittest.TestCase):
         self.provider = self.runner.providers.save(CONFIG)
         self.task_args = dict(provider_id=self.provider["id"], model="m2", enabled=True)
 
-    def make_runner(self):
-        runner = ProviderRunner(self.root, max_workers=1, clock=lambda: self.when)
+    def make_runner(self, max_workers=1):
+        runner = ProviderRunner(self.root, max_workers=max_workers, clock=lambda: self.when)
         self.addCleanup(runner.close, wait=True)
         return runner
 
@@ -72,6 +72,32 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual((valid["model"], valid["channel"]), ("m2", "实际"))
         self.assertEqual((valid["answer_A"], valid["answer_B"], valid["allocation"]), ("39", 1, [2, 3, 4]))
         self.assertTrue(valid["valid"])
+
+    def test_each_scheduled_work_keeps_its_actual_completion_time(self):
+        forged = ('<script id="bench-meta" type="application/json">'
+                  '{"generated_at":"2000-01-01T00:00:00+00:00","generation_seconds":99999}</script>')
+
+        def generate(*args, **kwargs):
+            self.when += timedelta(seconds=7, milliseconds=350)
+            return HTML.replace("</head>", forged + "</head>")
+
+        day = Bench(self.runner.runs.day_root())
+        key = self.runner.save_task(self.task_args | dict(schedule="interval", interval_minutes=1))["id"]
+        expected = {}
+        with patch("provider_runner.request_model", side_effect=generate):
+            for _ in range(2):
+                self.when += timedelta(minutes=1)
+                self.runner.tick()
+                result = self.wait_for(key, "success")
+                expected[result["filename"]] = self.when.isoformat(timespec="seconds")
+
+        entries = day.snapshot()["entries"]
+        self.assertEqual(len(entries), 2)
+        self.assertEqual({item["filename"]: item["generated_at"] for item in entries}, expected)
+        for item in entries:
+            self.assertIn(type(item["generation_seconds"]), (int, float))
+            self.assertGreaterEqual(item["generation_seconds"], 0)
+            self.assertNotEqual(item["generation_seconds"], 99999)
 
     def test_rejects_incomplete_responses(self):
         for response in ({"choices": []}, {"output": [{"type": "reasoning", "content": [{"text": HTML}]}]},
@@ -145,15 +171,74 @@ class ProviderTests(unittest.TestCase):
             self.runner.run_task(second)
             with self.assertRaises(ProviderError):
                 self.runner.run_task(first)
-            self.assertTrue(self.runner.cancel(first))
+            # A running cancellation can immediately promote the next queued task.
+            self.assertTrue(self.runner.cancel(second))
             with self.assertRaisesRegex(ProviderError, "运行或排队"):
                 self.runner.remove_provider(self.provider["id"], related_task_ids=[first, second])
             self.assertEqual(self.runner.providers.list_public(), [self.provider])
-            self.assertTrue(self.runner.cancel(second))
+            self.assertTrue(self.runner.cancel(first))
             gate.set()
             self.runner.close(wait=True)
             self.assertEqual(generate.call_count, 1)
             self.assertFalse(list(self.root.rglob("*.html")))
+
+    def test_cancelling_both_workers_frees_slots_before_old_requests_return(self):
+        self.runner.close(wait=True)
+        self.runner = self.make_runner(max_workers=2)
+        keys = [self.runner.save_task(self.task_args | dict(prompt=str(i)))["id"] for i in range(5)]
+        started = [threading.Event() for _ in keys]
+        late = [threading.Event() for _ in keys]
+        release_old = threading.Event()
+        retry_started = threading.Event()
+        release_retry = threading.Event()
+
+        def generate(config, prompt, *, on_progress, **kwargs):
+            i = int(prompt)
+            if i == 0 and started[i].is_set():
+                on_progress(12)
+                retry_started.set()
+                release_retry.wait(20)
+                return HTML
+            started[i].set()
+            release_old.wait(20)
+            on_progress(999)
+            late[i].set()
+            return HTML.replace("test", "stale")
+
+        with patch("provider_runner.request_model", side_effect=generate):
+            try:
+                for key in keys:
+                    self.runner.run_task(key)
+                for i in (0, 1):
+                    self.assertTrue(started[i].wait(2))
+                self.assertEqual([t["status"] for t in self.runner.list_tasks()],
+                                 ["running", "running", "queued", "queued", "queued"])
+                for key in keys[:2]:
+                    self.assertTrue(self.runner.cancel(key))
+                for i in (2, 3):
+                    self.assertTrue(started[i].wait(2), "Old requests still occupy the worker slots")
+                self.assertFalse(started[4].is_set())
+
+                # Cancel the remaining queue and both replacements, then retry the first task.
+                for key in reversed(keys[2:]):
+                    self.assertTrue(self.runner.cancel(key))
+                self.runner.run_task(keys[0])
+                self.assertTrue(retry_started.wait(2))
+                release_old.set()
+                for event in late[:4]:
+                    self.assertTrue(event.wait(2))
+                retry = self.runner.list_tasks()[0]
+                self.assertEqual((retry["status"], retry["received_chars"]), ("running", 12))
+                release_retry.set()
+                done = self.wait_for(keys[0], "success")
+            finally:
+                release_old.set()
+                release_retry.set()
+                self.runner.close(wait=True)
+        self.assertFalse(started[4].is_set())
+        self.assertEqual([t["status"] for t in self.runner.list_tasks()[1:]], ["cancelled"] * 4)
+        self.assertEqual(done["received_chars"], 12)
+        self.assertEqual([file.name for file in self.root.rglob("*.html")], [done["filename"]])
 
     def test_daily_cleanup_owns_only_its_marked_directories_on_restart(self):
         runs = self.runner.runs

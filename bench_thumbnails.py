@@ -64,8 +64,23 @@ class ThumbnailQueue:
             job = self._pending.get(path)
             if job is None:
                 job = self._pending[path] = Future()
-                self._jobs.put((path, html, scale))
+                self._jobs.put((path, html, scale, job))
         return job.result()
+
+    def discard(self, version):
+        # Covers are derived data. A locked cache file must not undo a deletion.
+        if self.cache_dir.is_symlink() or (hasattr(self.cache_dir, "is_junction") and self.cache_dir.is_junction()):
+            return
+        with self._lock:
+            for scale in (1, 2):
+                path = self.cache_dir / f"{version}-{scale}x.png"
+                job = self._pending.pop(path, None)
+                if job is not None:
+                    job.set_result(None)
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    logging.warning("无法清理该作品的 %dx 预览缓存", scale)
 
     def close(self):
         with self._lock:
@@ -92,7 +107,9 @@ class ThumbnailQueue:
                     continue
                 if item is None or self._closed:
                     return
-                path, html, scale = item
+                path, html, scale, job = item
+                if job.done():
+                    continue
                 result = None
                 try:
                     if browser is None or not browser.is_connected():
@@ -112,13 +129,15 @@ class ThumbnailQueue:
                     with TemporaryDirectory(dir=self.cache_dir) as directory:
                         temp = Path(directory) / "cover.png"
                         temp.write_bytes(png)
-                        temp.replace(path)
-                    result = path
+                        with self._lock:
+                            if self._pending.get(path) is job:
+                                temp.replace(path)
+                                result = path
                 except Exception as exc:
                     if not self._closed:
                         logging.warning("无法生成封面 %s（%s）", path.name, exc)
                 finally:
                     with self._lock:
-                        job = self._pending.pop(path, None)
-                        if job is not None:
+                        if self._pending.get(path) is job:
+                            del self._pending[path]
                             job.set_result(result)

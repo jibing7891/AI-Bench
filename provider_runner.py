@@ -275,6 +275,108 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_request_context = threading.local()
+
+
+def _shutdown_socket(sock):
+    """Wake a blocked HTTP read without calling an SSL wrapper across threads."""
+    try:
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except (OSError, TypeError, AttributeError):
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except (OSError, TypeError, AttributeError):
+            pass
+
+
+class _RequestToken:
+    """Cancellation state shared by a task and its HTTP request thread."""
+
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self._sockets = set()
+        self._lock = threading.Lock()
+
+    def register_socket(self, sock):
+        if sock is None:
+            return
+        with self._lock:
+            if self.cancelled.is_set():
+                close = True
+            else:
+                self._sockets.add(sock)
+                close = False
+        if close:
+            _shutdown_socket(sock)
+
+    def unregister_socket(self, sock):
+        with self._lock:
+            self._sockets.discard(sock)
+
+    def cancel(self):
+        self.cancelled.set()
+        with self._lock:
+            sockets = tuple(self._sockets)
+        for sock in sockets:
+            _shutdown_socket(sock)
+
+
+def _request_token():
+    return getattr(_request_context, "token", None)
+
+
+def _track_connection_creation(connection):
+    token = _request_token()
+    if not token:
+        return None
+    create_connection = connection._create_connection
+
+    def create(address, timeout=None, source_address=None):
+        sock = create_connection(address, timeout, source_address)
+        token.register_socket(sock)
+        if token.cancelled.is_set():
+            _shutdown_socket(sock)
+            raise OSError("request cancelled")
+        return sock
+
+    connection._create_connection = create
+    return token
+
+
+class _TrackedHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        token = _track_connection_creation(self)
+        super().connect()
+        token = token or _request_token()
+        if token:
+            token.register_socket(self.sock)
+            if token.cancelled.is_set():
+                self.close()
+                raise OSError("request cancelled")
+
+
+class _TrackedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        token = _track_connection_creation(self)
+        super().connect()
+        token = token or _request_token()
+        if token:
+            token.register_socket(self.sock)
+            if token.cancelled.is_set():
+                self.close()
+                raise OSError("request cancelled")
+
+
+class _TrackedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_TrackedHTTPConnection, req)
+
+
+class _TrackedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_TrackedHTTPSConnection, req, context=self._context)
+
+
 def _provider_headers(api_key, *, stream=False):
     """Identify the application consistently for discovery and generation."""
     return {
@@ -455,6 +557,9 @@ def _connection_error(exc, started, *, tunnel=False):
 def request_model(config, prompt, *, model, on_progress=None):
     if model not in config.models or not config.enabled:
         raise ProviderError("供应商已停用或模型不在列表中")
+    token = _request_token()
+    if token and token.cancelled.is_set():
+        raise ProviderError("任务已取消")
     content = _prompt(prompt) + DELIVERY
     if config.protocol == "chat":
         body = {"model": model, "messages": [{"role": "user", "content": content}]}
@@ -465,8 +570,17 @@ def request_model(config, prompt, *, model, on_progress=None):
     request = urllib.request.Request(config.api_url, data=json.dumps(body, ensure_ascii=False).encode(),
                                      headers=headers)
     started = time.monotonic()
+    opener = urllib.request.build_opener(_NoRedirect, _TrackedHTTPHandler, _TrackedHTTPSHandler)
+    response_socket = None
     try:
-        with urllib.request.build_opener(_NoRedirect).open(request, timeout=config.timeout) as response:
+        with opener.open(request, timeout=config.timeout) as response:
+            if token:
+                fp = getattr(response, "fp", None)
+                raw_fp = getattr(fp, "raw", fp)
+                response_socket = getattr(raw_fp, "_sock", None) or getattr(fp, "_sock", None)
+                token.register_socket(response_socket)
+                if token.cancelled.is_set():
+                    raise OSError("request cancelled")
             media_type = response.headers.get_content_type()
             if response.headers.get("cf-mitigated", "").lower() == "challenge":
                 raise ProviderError("生成接口要求交互验证，请确认供应商提供的 API 入口。")
@@ -474,13 +588,22 @@ def request_model(config, prompt, *, model, on_progress=None):
                 return _read_response_stream(response, api_key=config.api_key, started=started,
                                              timeout=config.timeout, on_progress=on_progress)
             raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if token and token.cancelled.is_set():
+                raise OSError("request cancelled")
+            if token and response_socket:
+                token.unregister_socket(response_socket)
     except urllib.error.HTTPError as exc:
         with exc:
             message = _unavailable_error(exc) if exc.code == 503 else _upstream_http_error(exc.code, config)
         raise ProviderError(message) from None
     except (http.client.HTTPException, OSError) as exc:
+        if token and token.cancelled.is_set():
+            raise ProviderError("任务已取消") from None
         tunnel = bool(getattr(request, "_tunnel_host", None))
         raise ProviderError(_connection_error(exc, started, tunnel=tunnel)) from None
+    finally:
+        if token and response_socket:
+            token.unregister_socket(response_socket)
     if len(raw) > MAX_RESPONSE_BYTES:
         raise ProviderError("供应商响应超过 16 MB 限制")
     try:
@@ -649,11 +772,15 @@ def extract_html(text):
     return html
 
 
-def ensure_metadata(html, *, channel, model):
+def ensure_metadata(html, *, channel, model, generated_at=None, generation_seconds=None):
     # 仅采用真实作答，供应商与模型以本次请求的配置为准。缺失作答仍显示格式违规。
     meta = _metadata(html.encode())
     meta = {k: meta[k] for k in ("answer_A", "answer_B", "allocation") if meta[k] is not None}
     meta.update(channel=channel, model=model)
+    if generated_at is not None:
+        meta["generated_at"] = generated_at.isoformat(timespec="seconds")
+    if generation_seconds is not None:
+        meta["generation_seconds"] = generation_seconds
     data = json.dumps(meta, ensure_ascii=False).replace("<", r"\u003c")
     tag = '<script type="application/json" id="bench-meta">' + data + "</script>"
     old = re.compile(r"""<script\b(?=[^>]*\bid\s*=\s*(?:"bench-meta"|'bench-meta'|bench-meta(?=[\s>])))[^>]*>.*?</script\s*>""", re.I | re.S)
@@ -933,7 +1060,7 @@ class ProviderRunner:
             if automatic:
                 task["next_run_at"] = _next(task, now)
             result = self._update(key, task)
-            token = self._active[key] = object()
+            token = self._active[key] = _RequestToken()
             self._started[key] = time.monotonic()
             self._received[key] = 0
             self._jobs.put((key, token, path, prompt, config))
@@ -942,10 +1069,12 @@ class ProviderRunner:
     def cancel(self, key):
         with self._lock:
             task = self._get(key)
-            if key not in self._active:
+            token = self._active.get(key)
+            if token is None:
                 return False
             self._update(key, dict(task, status="cancelled", last_error="已取消本次运行"))
             self._active.pop(key)
+            token.cancel()
             self._finish_progress(key)
             return True
 
@@ -963,6 +1092,44 @@ class ProviderRunner:
             if self._active.get(key) is token:
                 self._received[key] = received
 
+    def _run_request(self, key, token, config, prompt, model):
+        """Run a provider request outside the scheduler worker.
+
+        A provider can stop responding after the task has been cancelled. The
+        worker must be able to take the next task while that old request is
+        unwinding, and the token check below keeps its late result isolated.
+        """
+        result = queue.Queue(maxsize=1)
+
+        def invoke():
+            _request_context.token = token
+            try:
+                result.put((True, request_model(
+                    config, prompt, model=model,
+                    on_progress=lambda received: self._report_progress(key, token, received))))
+            except Exception as exc:
+                result.put((False, exc))
+            finally:
+                try:
+                    del _request_context.token
+                except AttributeError:
+                    pass
+
+        threading.Thread(target=invoke, daemon=True,
+                         name=f"bench-request-{key}").start()
+        while True:
+            try:
+                ok, value = result.get(timeout=.05)
+                if not ok:
+                    raise value
+                return False, value
+            except queue.Empty:
+                with self._lock:
+                    cancelled = self._active.get(key) is not token
+                if cancelled or token.cancelled.is_set() or self._closed.is_set():
+                    token.cancel()
+                    return True, None
+
     def _worker(self):
         while not self._closed.is_set():
             job = self._jobs.get()
@@ -978,9 +1145,15 @@ class ProviderRunner:
                     task = self._update(key, dict(self._get(key), status="running"))
                     if self.providers.get(task["provider_id"]) != config:
                         raise ProviderError("排队期间供应商配置已变更，请重新运行")
-                text = request_model(config, prompt, model=task["model"],
-                                     on_progress=lambda received: self._report_progress(key, token, received))
-                html = ensure_metadata(extract_html(text), channel=config.name, model=task["model"])
+                # 作品单独记录请求耗时，任务的 elapsed_seconds 还包含排队时间。
+                request_start = time.monotonic()
+                cancelled, text = self._run_request(key, token, config, prompt, task["model"])
+                if cancelled:
+                    continue
+                generated_at = self._clock()
+                duration = round(time.monotonic() - request_start, 1)
+                html = ensure_metadata(extract_html(text), channel=config.name, model=task["model"],
+                                       generated_at=generated_at, generation_seconds=duration)
                 with self._lock:
                     if self._active.get(key) is not token:
                         continue
@@ -1033,6 +1206,8 @@ class ProviderRunner:
     def close(self, wait=False):
         with self._lock:
             self._closed.set()
+            for token in self._active.values():
+                token.cancel()
             self._active.clear()
             for _ in self._threads:
                 self._jobs.put(None)

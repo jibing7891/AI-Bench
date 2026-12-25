@@ -58,9 +58,9 @@ class StreamingTests(unittest.TestCase):
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.server.handle_error = lambda request, client_address: None
+        self.addCleanup(self.thread.join, 2)
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
-        self.addCleanup(self.thread.join, 2)
 
     def config(self, endpoint="/v1/responses", *, protocol="responses", timeout=2):
         return ProviderConfig("local", "本地模拟", self.origin + endpoint, API_KEY,
@@ -192,6 +192,66 @@ class StreamingTests(unittest.TestCase):
                     request_model(self.config(endpoint, timeout=timeout), "p", model="local-model")
                 self.assertNotIn(API_KEY, str(caught.exception))
                 self.assertNotIn("partial", str(caught.exception))
+
+    def test_cancel_closes_header_and_stream_waits_and_unblocks_queue(self):
+        waiting = threading.Event()
+        disconnected = {model: threading.Event() for model in ("headers", "stream")}
+        cleanup = threading.Event()
+
+        def responses(handler, record):
+            model = record["body"]["model"]
+            if model == "next":
+                self.sse_start(handler)
+                self.sse_event(handler, "response.completed",
+                               {"type": "response.completed", "response": {"output_text": HTML}})
+                self.sse_end(handler)
+                return
+            if model == "headers":
+                waiting.set()
+            else:
+                self.sse_start(handler)
+                self.sse_event(handler, "response.output_text.delta",
+                               {"type": "response.output_text.delta", "delta": "old"})
+            # Keep the response open until the client disconnects or the test ends.
+            handler.close_connection = True
+            handler.connection.settimeout(0.1)
+            while not cleanup.is_set():
+                try:
+                    if handler.connection.recv(1):
+                        continue
+                except TimeoutError:
+                    continue
+                except ConnectionError:
+                    pass
+                disconnected[model].set()
+                return
+
+        self.handler = responses
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runner = ProviderRunner(root, max_workers=2)
+        self.addCleanup(runner.close, wait=True)
+        self.addCleanup(cleanup.set)
+        provider = runner.providers.save({
+            "name": "local", "api_url": self.origin + "/v1/responses", "api_key": API_KEY,
+            "protocol": "responses", "models": ["headers", "stream", "next"], "timeout": 10,
+        })
+        ids = {}
+        for model in provider["models"]:
+            task = runner.save_task({"provider_id": provider["id"], "model": model, "prompt": "local prompt"})
+            ids[model] = task["id"]
+            runner.run_task(task["id"])
+        self.assertTrue(waiting.wait(2))
+        self.wait_received(runner, ids["stream"], 3)
+        self.wait_task(runner, ids["next"], "queued")
+        started = time.monotonic()
+        for model in disconnected:
+            self.assertTrue(runner.cancel(ids[model]))
+        self.assertLess(time.monotonic() - started, 2)
+        for model, closed in disconnected.items():
+            with self.subTest(model=model):
+                self.assertTrue(closed.wait(2), "cancel did not close the HTTP connection")
+                self.wait_task(runner, ids[model], "cancelled")
+        self.wait_task(runner, ids["next"], "success", timeout=2)
 
     def test_cancel_and_rerun_keep_progress_and_published_result_separate(self):
         first_seen = threading.Event()

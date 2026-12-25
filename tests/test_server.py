@@ -134,6 +134,58 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(second[1], "other.html")
         self.assertEqual(second[11:], ["", "", "", "格式违规"])
 
+    def test_delete_work_requires_current_version_and_removes_review(self):
+        self.api(IMPORT_URL, WORK)
+        self.api("/api/import?name=other.html", b"<p>other</p>")
+        self.api("/api/save", {"reviews": {NAME: {"reasoning": 8}, "other.html": {"visual": 6}}})
+        item = next(row for row in self.api("/api/board")["entries"] if row["filename"] == NAME)
+        cache = self.app.covers.cache_dir
+        cache.mkdir(parents=True, exist_ok=True)
+        cached = cache / (item["version"] + "-1x.png")
+        cached.write_bytes(b"cover")
+
+        path = "/api/work/delete?mode=live"
+        self.api(path, {"name": NAME, "version": "0" * 64}, 400)
+        self.assertTrue((self.app.live.entries / NAME).is_file())
+        self.assertEqual(self.api("/api/board")["entries"][0]["total"], 8)
+
+        self.assertEqual(self.api(path, {"name": NAME, "version": item["version"]}),
+                         {"deleted": NAME})
+        self.assertFalse((self.app.live.entries / NAME).exists())
+        self.assertFalse(cached.exists())
+        remaining = self.api("/api/board")["entries"]
+        self.assertEqual([row["filename"] for row in remaining], ["other.html"])
+        self.assertEqual(remaining[0]["total"], 6)
+        scores = json.loads(self.app.live.scores.read_text(encoding="utf-8"))
+        self.assertNotIn(NAME, scores["reviews"])
+        self.assertEqual(self.api("/api/work/delete?mode=demo", {"name": NAME, "version": item["version"]}, 400)["error"],
+                         "示例作品不可删除")
+
+    def test_daily_delete_is_scoped_to_board_and_date_and_preserves_task(self):
+        self.api(IMPORT_URL, WORK)
+        daily, _ = self.app.daily()
+        (daily.entries / NAME).write_bytes(WORK)
+        daily.save({"reviews": {NAME: {"visual": 6}}})
+        board = self.api("/api/board?mode=daily")
+        target = {"name": NAME, "version": board["entries"][0]["version"]}
+        path = "/api/work/delete?mode=daily"
+        for url in ("/api/work/delete", "/api/work/delete?mode=auto", path, path + "&date=2000-01-01"):
+            self.api(url, target, 400)
+        url = path + "&date=" + board["date"]
+        for invalid in ({}, {"name": NAME}, dict(target, name=["bad"]), dict(target, name="../" + NAME)):
+            self.api(url, invalid, 400)
+        self.assertEqual(self.api("/api/daily")["count"], 1)
+        self.assertEqual(daily.snapshot()["entries"][0]["visual"], 6)
+        record = {"status": "success", "filename": NAME, "last_run_at": board["date"] + "T08:00:00"}
+        with patch.object(self.app.runner, "list_tasks", side_effect=lambda: [record.copy()]):
+            self.assertEqual(self.api("/api/tasks")["tasks"], [record])
+            self.assertEqual(self.api(url, target), {"deleted": NAME})
+            self.assertEqual(self.api("/api/tasks")["tasks"], [dict(record, filename=None)])
+        self.assertEqual(self.api("/api/daily")["count"], 0)
+        self.assertEqual(self.api("/api/board?mode=daily")["entries"], [])
+        self.assertEqual(self.request("/work?mode=live&name=" + quote(NAME))[1], WORK)
+        self.assertEqual(self.api("/api/board?mode=demo")["entries"][0]["filename"], NAME)
+
     def test_stop_service(self):
         self.assertEqual(self.api("/api/stop", {}), {"stopped": True})
         self.thread.join(2)

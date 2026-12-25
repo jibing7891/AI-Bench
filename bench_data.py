@@ -75,12 +75,22 @@ def _metadata(html):
 
     channel, model = text("channel"), text("model")
     a, b = answer("answer_A"), answer("answer_B")
+    generated_at = text("generated_at")
+    if generated_at:
+        try:
+            stamp = datetime.fromisoformat(generated_at)
+            generated_at = stamp.isoformat(timespec="seconds") if stamp.tzinfo else None
+        except ValueError:
+            generated_at = None
+    duration = data.get("generation_seconds")
     allocation = data.get("allocation")
     if not (isinstance(allocation, list) and len(allocation) == 3
             and all(type(i) is int for i in allocation)):
         allocation = None
     return {
         "channel": channel or "未知渠道", "model": model or "未标注模型",
+        "generated_at": generated_at,
+        "generation_seconds": duration if _number(duration) and duration >= 0 else None,
         "answer_A": a, "answer_B": b, "allocation": allocation,
         "valid": all(v is not None for v in (channel, model, a, b, allocation)),
     }
@@ -88,6 +98,11 @@ def _metadata(html):
 
 _AXES = ("reasoning", "visual")
 _FILE_LOCK = threading.Lock()
+
+
+def _linked(path: Path) -> bool:
+    """Treat directory junctions like symlinks on Windows."""
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
 
 
 def _check_truth(truth):
@@ -158,8 +173,41 @@ class Bench:
 
     def _files(self):
         for path in self.entries.iterdir():
-            if path.suffix.lower() == ".html" and not path.is_symlink() and path.is_file():
+            if path.suffix.lower() == ".html" and not _linked(path) and path.is_file():
                 yield path
+
+    def delete(self, name: str, version: str) -> None:
+        """Delete only the exact work version presented for confirmation."""
+        if not isinstance(name, str) or not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{64}", version):
+            raise ValueError("请指定有效的作品文件名和版本")
+        with _FILE_LOCK:
+            if _linked(self.entries):
+                raise ValueError("作品目录不能是符号链接或目录联接")
+            path = next((item for item in self._files() if item.name == name), None)
+            if path is None:
+                raise ValueError(f"未找到作品 {name}")
+            with path.open("rb") as source:
+                original = os.fstat(source.fileno())
+                current = hashlib.file_digest(source, "sha256").hexdigest()
+            if current != version:
+                raise ValueError("作品已变化，请刷新后重试")
+
+            # 先保存评分变更，文件被占用或已替换时恢复原评分。
+            data = self._read()
+            review = data["reviews"].pop(name, None)
+            if review is not None:
+                self._write(data)
+            try:
+                latest = path.lstat()
+                if (_linked(self.entries) or not os.path.samestat(original, latest)
+                        or original.st_mtime_ns != latest.st_mtime_ns or original.st_size != latest.st_size):
+                    raise ValueError("作品已变化，请刷新后重试")
+                path.unlink()
+            except (OSError, ValueError):
+                if review is not None:
+                    data["reviews"][name] = review
+                    self._write(data)
+                raise
 
     def snapshot(self) -> dict:
         with _FILE_LOCK:

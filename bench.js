@@ -83,7 +83,7 @@ async function flush() {
       dirty = {};
       status("保存中…");
       try {
-        await request("/api/save?mode=" + mode, patch);
+        await request("/api/save?" + boardParams(), patch);
       } catch (err) {
         const latest = dirty;
         dirty = patch;
@@ -171,8 +171,11 @@ async function loadBoard(target = mode, clear = false) {
     busy = false;
   }
 }
+function boardParams(extra = {}) {
+  return new URLSearchParams({mode, ...(mode === "daily" ? {date:dayOnBoard} : {}), ...extra});
+}
 function asset(path, item, extra) {
-  return path + "?" + new URLSearchParams({mode, name:item.filename, v:item.version, ...extra});
+  return path + "?" + boardParams({name:item.filename, v:item.version, ...extra});
 }
 function logo(item) {
   const marks = [[/gpt|openai|^o[1-9]/i,"openai"],[/claude|anthropic/i,"claude-color"],
@@ -183,11 +186,40 @@ function logo(item) {
   }
   return '<span class="modelIcon">' + icon("cube") + "</span>";
 }
+const workDate = new Intl.DateTimeFormat("zh-CN", {year:"numeric", month:"2-digit", day:"2-digit"});
+const workClock = new Intl.DateTimeFormat("zh-CN", {hour:"2-digit", minute:"2-digit", second:"2-digit", hourCycle:"h23"});
+function workTime(item, detailed) {
+  const generatedAt = Date.parse(item.generated_at);
+  const generated = Number.isFinite(generatedAt);
+  const estimated = !generated && mode === "daily";
+  const date = new Date(generated ? generatedAt : item.mtime);
+  const day = workDate.format(date).replaceAll("/", "-");
+  const clock = workClock.format(date);
+  const fullLabel = generated ? "生成时间" : estimated ? "生成时间约为" : "文件修改时间";
+  const stamp = document.createElement("span");
+  stamp.className = "work-time";
+  stamp.innerHTML = icon("clock") + "<time></time>";
+  const time = $("time",stamp);
+  time.dateTime = date.toISOString();
+  const full = fullLabel + " " + day + " " + clock;
+  const short = (mode === "daily" ? "" : day.slice(5) + " ") + clock;
+  time.textContent = detailed ? full : estimated ? "约 " + short + " 生成" : (generated ? "生成 " : "修改 ") + short;
+  stamp.title = full;
+  if (estimated) stamp.title += "（根据文件修改时间估算）";
+  else if (!generated) stamp.title += "（未记录生成时间）";
+  if (generated && Number.isFinite(item.generation_seconds)) {
+    const seconds = item.generation_seconds.toLocaleString("zh-CN", {maximumFractionDigits:1}) + " 秒";
+    stamp.append((detailed ? "· 耗时 " : "· ") + seconds);
+    stamp.title += " · 生成耗时 " + seconds + "（不含排队）";
+  }
+  return stamp;
+}
 function buildRating(root, item) {
   const identity = document.createElement("div");
   identity.className = "identity";
-  identity.innerHTML = logo(item) + '<div class="name"><h3></h3><p></p></div>' +
-    '<div class="total" title="总分"><strong></strong> / 20</div>';
+  identity.innerHTML = logo(item) + '<div class="name"><div class="work-heading"><h3></h3>' +
+    '<div class="total" title="总分"><strong></strong> / 20</div></div>' +
+    '<div class="work-meta"><p></p></div></div>';
   $("h3", identity).textContent = item.model;
   $("p", identity).textContent = item.channel;
   identity.title = [item.model, item.channel, item.filename].join(" · ");
@@ -208,7 +240,10 @@ function buildRating(root, item) {
     }
     ratings.append(row);
   }
-  root.append(identity,ratings);
+  root.append(identity);
+  const detailed = root.matches("aside");
+  (detailed ? root : $(".work-meta",identity)).append(workTime(item, detailed));
+  root.append(ratings);
   paintRating(root, item);
 }
 function paintRating(root, item) {
@@ -240,6 +275,7 @@ function makeCard(item) {
     previewList = visible.slice();
     play(item);
   };
+  if (mode !== "demo") cover.after(workDeleteButton(item));
   image.onload = () => {
     $(".fallback",cover).hidden = true;
     image.classList.add("ready");
@@ -310,6 +346,63 @@ function rate(item,key,n) {
   sortTimer = setTimeout(render,900);
 }
 
+function workDeleteButton(item, withLabel = false) {
+  const btn = document.createElement("button");
+  btn.dataset.do = "deleteWork";
+  btn.className = withLabel ? "delete-work link danger" : "delete-work";
+  btn.innerHTML = icon("trash") + (withLabel ? "删除作品" : "");
+  btn.title = "删除作品";
+  btn.setAttribute("aria-label", "删除作品 " + item.model + " · " + item.filename);
+  btn.onclick = () => {
+    if (busy || stopped || !cards.has(item)) return;
+    const note = mode === "daily" ? "保留测试任务和运行记录。" : "保留其他目录的导入源文件。";
+    dialog("删除这件作品？", '<div class="delete-info"><strong></strong><p class="filepath"></p></div>' +
+      '<p class="delete-note">将永久删除作品文件和评分。' + note + '</p>' +
+      '<p role="alert" class="danger" hidden></p><div class="split">' +
+      button("cancelDeleteWork","取消") + button("confirmDeleteWork","删除作品","trash") + '</div>');
+    $(".delete-info strong",pop).textContent = item.model + " · " + item.channel;
+    $(".delete-info .filepath",pop).textContent = item.filename;
+    const cancel = $('[data-do="cancelDeleteWork"]',pop);
+    cancel.onclick = () => pop.close();
+    cancel.focus();
+    $('[data-do="confirmDeleteWork"]',pop).onclick = () => deleteWork(item);
+  };
+  return btn;
+}
+async function deleteWork(item) {
+  if (busy || stopped || !pop.open || !cards.has(item)) return;
+  const error = $('[role="alert"]',pop);
+  const controls = $$("button",pop);
+  busy = true;
+  controls.forEach(btn => btn.disabled = true);
+  error.hidden = true;
+  try {
+    if (!await flush()) throw new Error("评分尚未保存，请先重试保存。");
+    if (!pop.open || !error.isConnected) return;
+    const result = await request("/api/work/delete?" + boardParams(), {name:item.filename, version:item.version});
+    if (result.deleted !== item.filename) throw new Error("未能确认删除结果，请刷新榜单核对。");
+    if (error.isConnected) pop.close();
+    if (playing === item) preview.close();
+    entries = entries.filter(entry => entry !== item);
+    cards.delete(item);
+    render();
+    if (mode === "daily") {
+      today.count = entries.length;
+      showDailyCount();
+      syncRuns();
+    }
+    notify("作品和评分已删除");
+  } catch (err) {
+    if (pop.open) {
+      error.textContent = err.message;
+      error.hidden = false;
+    } else notify(err.message,true);
+  } finally {
+    busy = false;
+    controls.forEach(btn => btn.disabled = false);
+  }
+}
+
 function play(item) {
   playing = item;
   const frame = document.createElement("iframe");
@@ -325,6 +418,7 @@ function play(item) {
     '<div class="context"><span class="state"></span>' + button("retry","重试保存","","danger") +
     '</div>' + button("close","退出试玩","","primary exit"));
   $(".detail",side).textContent = item.filename;
+  if (mode !== "demo") $(".context",side).append(workDeleteButton(item,true));
   if (mode === "daily") {
     const snapshot = document.createElement("details");
     snapshot.innerHTML = '<summary>查看本次测试题</summary><pre></pre>';
@@ -375,7 +469,7 @@ function showDailyCount() {
   $("#todayCount").textContent = today.count ? "（"+today.count+" 件）" : "（暂无）";
 }
 async function refreshDailyBoard() {
-  if (!autoPending || !today.count || busy || preview.open || Object.keys(dirty).length || inFlight || stopped) return;
+  if (!autoPending || !today.count || busy || pop.open || preview.open || Object.keys(dirty).length || inFlight || stopped) return;
   autoPending = false;
   if (!await loadBoard("daily", mode !== "daily")) autoPending = true;
 }

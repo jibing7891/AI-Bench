@@ -36,7 +36,7 @@ STATIC = {
 
 
 def check_name(name):
-    if (not name or name in {".", ".."} or Path(name).suffix.lower() != ".html"
+    if (not isinstance(name, str) or not name or name in {".", ".."} or Path(name).suffix.lower() != ".html"
             or any(ch in name for ch in '/\\:*?"<>|') or not name.strip()
             or any(ord(ch) < 32 for ch in name)
             or (sys.platform == "win32" and os.path.isreserved(name))):
@@ -205,7 +205,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/providers":
                 return self.send({"providers": app.runner.providers.list_public()})
             if path == "/api/tasks":
-                return self.send({"tasks": app.runner.list_tasks(), "supports_related_task_delete": True})
+                tasks = app.runner.list_tasks()
+                today = app.runner.runs.today().isoformat()
+                for task in tasks:
+                    filename = task.get("filename")
+                    if filename and (task.get("last_run_at") or "").startswith(today):
+                        work = app.runner.runs.root / today / "entries" / check_name(filename)
+                        if work.is_symlink() or not work.is_file():
+                            task["filename"] = None  # Keep the run record without a dead preview link.
+                return self.send({"tasks": tasks, "supports_related_task_delete": True})
             if path == "/api/daily":
                 return self.send(app.daily_status())
             if path == "/api/board":
@@ -265,6 +273,21 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/import" and mode == "live":
                 import_work(app.live.entries, name, raw)
                 return self.send({"added": name})
+            if path == "/api/work/delete":
+                if mode == "demo":
+                    raise ValueError("示例作品不可删除")
+                if params.get("mode") not in (["live"], ["daily"]):
+                    raise ValueError("请指定要删除作品的榜单")
+                if mode == "daily" and params.get("date") != [bench.entries.parent.name]:
+                    raise ValueError("请刷新今日榜单后重试")
+                payload = json.loads(raw or b"{}")
+                if not isinstance(payload, dict):
+                    raise ValueError("请提交有效的作品信息")
+                filename = check_name(payload.get("name"))
+                version = payload.get("version")
+                bench.delete(filename, version)
+                covers.discard(version)
+                return self.send({"deleted": filename})
             if path == "/api/stop":
                 self.send({"stopped": True})
                 app.shutdown()

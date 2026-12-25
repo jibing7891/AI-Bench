@@ -81,7 +81,7 @@ input::placeholder{color:var(--muted);opacity:.9}
 .view [aria-pressed=true]{color:var(--teal);background:var(--mint)}
 main{padding-bottom:88px}
 #board{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px}
-.card{border-radius:16px;background:var(--paper);box-shadow:var(--shadow);border:1px solid var(--sep);overflow:hidden;min-width:0;transition:box-shadow .25s}
+.card{position:relative;border-radius:16px;background:var(--paper);box-shadow:var(--shadow);border:1px solid var(--sep);overflow:hidden;min-width:0;transition:box-shadow .25s}
 .card:hover{box-shadow:0 5px 22px #182b4512}
 .cover{position:relative;display:flex;aspect-ratio:16/9;width:100%;overflow:hidden;background:var(--soft);color:var(--muted);font-size:13px}
 .cover:focus-visible{outline-offset:-4px}
@@ -96,6 +96,16 @@ main{padding-bottom:88px}
 .cover .expand{right:14px;left:auto;padding:0;width:30px;background:#0e192d85;transition:background .18s}
 .cover .expand svg{width:17px}
 .cover:hover .expand{background:#0e192dc9}
+.card .delete-work{position:absolute;right:52px;top:14px;width:30px;height:29px;background:#0e192da6;backdrop-filter:blur(9px);border-radius:8px;color:white}
+.card .delete-work:hover,.card .delete-work:focus-visible{background:#b93230}
+.delete-work svg{width:17px;height:17px}
+.list .delete-work{top:auto;right:auto;bottom:19px;left:19px}
+aside .delete-work{font-size:13px;gap:5px}
+.delete-info{min-width:0;overflow-wrap:anywhere}
+.delete-info .filepath{margin-top:7px}
+.delete-note{line-height:1.7;color:var(--text)}
+#pop [data-do="confirmDeleteWork"]{background:#b93230;border-color:transparent;color:white}
+#pop [data-do="confirmDeleteWork"]:hover{background:#a12725}
 .cardinfo{padding:19px 21px 20px}
 .identity{gap:12px;min-width:0}
 .modelIcon{display:grid;flex:none;place-items:center;border-radius:11px;height:41px;width:41px;background:var(--soft);color:var(--teal)}
@@ -106,11 +116,16 @@ main{padding-bottom:88px}
 .modelIcon.gemini-color,.modelIcon.deepseek-color{background:#edf4ff}
 .modelIcon.qwen-color{background:#f1eeff}
 .name{min-width:0;flex:1}
+.work-heading,.work-meta{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.work-meta{margin-top:2px;color:var(--muted)}
+.work-time{display:flex;align-items:center;gap:4px;font-size:12px;line-height:18px;white-space:nowrap}
+.work-time svg{width:13px;height:13px}
+aside .work-time{color:var(--text);font-size:13px;flex-wrap:wrap}
 .name h3,.name p{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .name h3{font:650 18px/1.35 "Inter","Segoe UI","Noto Sans SC",sans-serif;letter-spacing:-.32px}
-.name p{font-size:13px;color:var(--muted);margin-top:2px}
-.total{white-space:nowrap;color:var(--muted);font-size:14px}
-.total strong{font:700 28px/1.2 "Inter","Segoe UI",sans-serif;letter-spacing:-1.1px;color:var(--teal)}
+.name p{font-size:13px}
+.total{display:flex;align-items:baseline;gap:4px;white-space:nowrap;color:var(--muted);font-size:14px;line-height:1}
+.total strong{font:700 26px/1 "Inter","Segoe UI",sans-serif;letter-spacing:-1.1px;color:var(--teal)}
 .total strong.null{color:var(--muted);font-weight:500}
 .ratings{border-top:1px solid var(--sep);margin-top:16px;padding-top:13px;display:grid;gap:5px;min-width:0}
 .rating{gap:clamp(10px,1.15vw,23px);line-height:26px;white-space:nowrap;color:var(--text);font-weight:500}
@@ -278,7 +293,7 @@ aside{display:flex;flex-direction:column;padding:24px;gap:14px;min-width:0}
 aside .ratings{margin-top:0}
 aside .rating{gap:12px}
 aside .name h3,aside .name p,aside p{white-space:normal;overflow-wrap:anywhere}
-aside .context{margin-top:auto}
+aside .context{margin-top:auto;flex-wrap:wrap}
 aside .detail{padding:12px;background:var(--soft);border-radius:8px}
 .pager{gap:10px;margin-left:auto;margin-right:16px;padding-right:16px;border-right:1px solid var(--sep);font-size:13px;color:var(--muted)}
 .pager svg{transform:rotate(90deg)}
@@ -298,7 +313,8 @@ aside .detail{padding:12px;background:var(--soft);border-radius:8px}
  #board:not(.list) .cover{max-height:var(--cover-room)}
  #board:not(.list) .cardinfo{padding:10px 16px 9px}
  #board:not(.list) .name h3{font-size:17px;line-height:22px}
- #board:not(.list) .name p{margin-top:1px;line-height:18px}
+ #board:not(.list) .work-meta{margin-top:1px;line-height:18px}
+ #board:not(.list) .total strong{font-size:22px}
  #board:not(.list) .ratings{margin-top:7px;padding-top:6px;gap:0}
  #board:not(.list) .stars button{height:26px}
 }
@@ -371,6 +387,9 @@ aside .detail{padding:12px;background:var(--soft);border-radius:8px}
  .stars button svg{width:min(100%,20px)}
  .list .cardinfo{padding:0}.list .rating{font-size:12px;gap:4px}
  .list .modelIcon{display:none}.list .name h3{font-size:14px}.list .total{font-size:10px}.list .total strong{font-size:19px}
+ .list .work-meta{flex-direction:column;align-items:flex-start;gap:1px}
+ .list .work-meta p{max-width:100%}
+ .list .work-time{flex-wrap:wrap}
  .list .card{gap:10px;padding:10px}.list .cover{align-self:stretch;aspect-ratio:auto;font-size:10px;white-space:normal}
  .list .rating output{min-width:14px;font-size:13px}.list .stars button svg{width:min(100%,15px)}
  .floating{right:16px;bottom:16px}#toolsPanel{right:10px;bottom:10px;max-height:calc(100dvh - 20px)}
